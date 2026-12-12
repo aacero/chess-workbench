@@ -1,0 +1,24 @@
+[Unit]
+Description=scid-web read-only server (for Tailscale Serve)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Replace YOUR_HOST.YOUR_TAILNET.ts.net with your Tailscale MagicDNS hostname.
+# Adjust --db-dir, --book-dir, --engines-config, and --autoload to match your layout.
+ExecStart=%h/.local/bin/scid-web \
+  --read-only \
+  --host 127.0.0.1 \
+  --port 8780 \
+  --db-dir %h/scid-web/data \
+  --book-dir %h/scid-web/data/books \
+  --engines-config %h/scid-web/engines.json \
+  --allowed-host YOUR_HOST.YOUR_TAILNET.ts.net:8780 \
+  --allowed-origin https://YOUR_HOST.YOUR_TAILNET.ts.net:8780 \
+  --autoload reference/LumbrasGigaBase_OTB,databases/otb_master,databases/online_blitz,databases/online_rapid,databases/online_classical,databases/my_blunders,databases/repertoire_white,databases/repertoire_black
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

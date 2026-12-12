@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""Normalize Lichess Study / OTB PGNs for SCID otb_master.si5 and Blunderbase.
+
+- Maps owner aliases (via --aliases or CHESS_OWNER_ALIASES) -> CHESS_OWNER_NAME
+- Fills missing White/Black/Round/Site tags cleanly
+- Splits ": Round N" out of Lichess Study Event headers into proper [Round "N"]
+- Optionally strips Lichess auto-analysis [%eval], NAGs, and engine variations
+  while keeping genuine human comments.
+"""
+
+import os
+import shutil
+import sys
+
+try:
+    import chess.pgn  # noqa: F401
+except ImportError:
+    uv = shutil.which("uv") or os.path.expanduser("~/.local/bin/uv")
+    if uv and os.path.exists(uv):
+        os.execv(uv, [uv, "run", "--quiet", "--with", "chess", "python3", *sys.argv])
+    raise SystemExit("Missing python-chess (`pip install chess` or install `uv`).")
+
+import argparse
+import io
+import pathlib
+import re
+
+
+LICHESS_AUTO_COMMENT_RE = re.compile(
+    r"^(Inaccuracy|Mistake|Blunder|Checkmate is now unavoidable|Lost forced checkmate sequence)\b.*",
+    re.I,
+)
+
+
+def load_config_env() -> None:
+    cfg = pathlib.Path(
+        os.environ.get("CHESS_WORKBENCH_CONFIG", "~/.config/chess-workbench/config.env")
+    ).expanduser()
+    if not cfg.exists():
+        return
+    for raw_line in cfg.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        val = os.path.expandvars(val)
+        os.environ.setdefault(key, val)
+
+
+def clean_human_comment(text: str) -> str:
+    if not text:
+        return ""
+    t = re.sub(r"\[%[^\]]+\]", "", text).strip()
+    if not t or LICHESS_AUTO_COMMENT_RE.match(t):
+        return ""
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def clean_game(
+    game: chess.pgn.Game, owner: str, aliases: set[str], default_site: str, strip_lichess: bool
+):
+    out = chess.pgn.Game()
+
+    event = game.headers.get("Event", "OTB Game").strip()
+    event = re.sub(r"\s{2,}", " ", event)
+    round_val = game.headers.get("Round", "?").strip()
+    m_rd = re.search(r":\s*Round\s+(\S+)\s*$", event, re.I)
+    if m_rd:
+        if round_val in ("", "?", "N/A"):
+            round_val = m_rd.group(1)
+        event = event[: m_rd.start()].strip()
+
+    study_name = game.headers.get("StudyName", "").strip()
+    if study_name and ":" in game.headers.get("Event", "") and not m_rd:
+        event = re.sub(r"\s{2,}", " ", study_name)
+
+    site = game.headers.get("Site", "").strip()
+    if not site or site in ("?", "N/A") or site.startswith("https://lichess.org/study"):
+        site = default_site
+
+    date = game.headers.get("Date", "").strip()
+    if not date or date in ("?", "????.??.??"):
+        date = game.headers.get("UTCDate", "????.??.??").strip()
+
+    white = game.headers.get("White", "").strip()
+    black = game.headers.get("Black", "").strip()
+    if white.lower() in aliases:
+        white = owner
+    if black.lower() in aliases:
+        black = owner
+    if not white or white in ("?", "N/A"):
+        white = "Unknown"
+    if not black or black in ("?", "N/A"):
+        black = "Unknown"
+
+    out.headers["Event"] = event
+    out.headers["Site"] = site
+    out.headers["Date"] = date
+    out.headers["Round"] = round_val or "?"
+    out.headers["White"] = white
+    out.headers["Black"] = black
+    out.headers["Result"] = game.headers.get("Result", "*").strip() or "*"
+
+    for extra in ("WhiteElo", "BlackElo", "ECO", "Opening", "TimeControl", "ChapterURL"):
+        val = game.headers.get(extra, "").strip()
+        if val and val not in ("?", "N/A"):
+            out.headers[extra] = val
+
+    src_node = game
+    dst_node = out
+    while src_node.variations:
+        nxt = src_node.variations[0]
+        dst_node = dst_node.add_variation(nxt.move)
+        if not strip_lichess:
+            cm = getattr(nxt, "comment", "") or ""
+            if cm:
+                dst_node.comment = cm
+        else:
+            raw_cm = getattr(nxt, "comment", None)
+            if raw_cm is None:
+                cms = getattr(nxt, "comments", None) or []
+                raw_cm = " ".join(str(x) for x in cms)
+            hc = clean_human_comment(raw_cm)
+            if hc:
+                if hasattr(dst_node, "comment"):
+                    dst_node.comment = hc
+                elif hasattr(dst_node, "comments"):
+                    dst_node.comments.append(hc)
+        src_node = nxt
+
+    return out
+
+
+def main() -> None:
+    load_config_env()
+    default_owner = os.environ.get("CHESS_OWNER_NAME", "Player")
+    default_aliases = os.environ.get("CHESS_OWNER_ALIASES", "me")
+
+    ap = argparse.ArgumentParser(description="Clean Lichess Study / OTB PGN for SCID & Blunderbase.")
+    ap.add_argument("input_pgn", type=pathlib.Path)
+    ap.add_argument("-o", "--output", type=pathlib.Path, required=True)
+    ap.add_argument("--owner", default=default_owner, help=f"Canonical player name (default: {default_owner})")
+    ap.add_argument("--aliases", default=default_aliases, help="Comma-separated lowercase aliases mapped to --owner")
+    ap.add_argument("--site", default="OTB")
+    ap.add_argument("--keep-lichess-evals", action="store_true")
+    args = ap.parse_args()
+
+    aliases = {a.strip().lower() for a in args.aliases.split(",") if a.strip()}
+    aliases.add(args.owner.strip().lower())
+    stream = io.StringIO(args.input_pgn.read_text(encoding="utf-8", errors="replace"))
+    cleaned = []
+    while True:
+        g = chess.pgn.read_game(stream)
+        if g is None:
+            break
+        cg = clean_game(g, args.owner, aliases, args.site, strip_lichess=not args.keep_lichess_evals)
+        exporter = chess.pgn.StringExporter(headers=True, variations=args.keep_lichess_evals, comments=True)
+        cleaned.append(cg.accept(exporter).strip())
+
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text("\n\n".join(cleaned) + ("\n" if cleaned else ""), encoding="utf-8")
+    print(f"Cleaned {len(cleaned)} game(s) -> {args.output}")
+
+
+if __name__ == "__main__":
+    main()

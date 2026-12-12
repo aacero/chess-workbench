@@ -1,0 +1,8 @@
+[Unit]
+Description=Backup personal SCID databases and config to off-site host
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/scid-backup

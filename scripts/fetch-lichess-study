@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Download one or more Lichess Studies as annotated PGNs into <SCID_DIR>/pgn/studies/
+# Usage:
+#   fetch-lichess-study <study-url-or-id> [...]
+#   LICHESS_TOKEN=lip_... fetch-lichess-study <private-study-url-or-id>
+#   fetch-lichess-study --import-otb <study-url-or-id>
+set -euo pipefail
+
+CFG="${CHESS_WORKBENCH_CONFIG:-$HOME/.config/chess-workbench/config.env}"
+# shellcheck disable=SC1090
+[ -f "$CFG" ] && source "$CFG"
+
+SCID_DIR="${SCID_DIR:-$HOME/chess/scid}"
+OUT_DIR="$SCID_DIR/pgn/studies"
+OTB_SI5="$SCID_DIR/databases/otb_master.si5"
+IMPORT_OTB=0
+TARGETS=()
+
+for arg in "$@"; do
+  case "$arg" in
+    --import-otb) IMPORT_OTB=1 ;;
+    -h|--help)
+      sed -n '2,6p' "$0"
+      exit 0
+      ;;
+    *) TARGETS+=("$arg") ;;
+  esac
+done
+
+if [ "${#TARGETS[@]}" -eq 0 ]; then
+  echo "Usage: fetch-lichess-study [--import-otb] <lichess-study-url-or-id> [...]" >&2
+  exit 1
+fi
+
+mkdir -p "$OUT_DIR"
+AUTH_ARGS=()
+if [ -n "${LICHESS_TOKEN:-}" ]; then
+  AUTH_ARGS=(-H "Authorization: Bearer ${LICHESS_TOKEN}")
+fi
+
+DOWNLOADED=()
+for target in "${TARGETS[@]}"; do
+  id=$(printf '%s' "$target" | sed -E 's|^https?://lichess\.org/study/([^/?#]+).*|\1|')
+  dest="$OUT_DIR/${id}.pgn"
+  echo "Downloading Lichess study ${id} -> ${dest}"
+  curl -fsSL "${AUTH_ARGS[@]}" \
+    "https://lichess.org/api/study/${id}.pgn?clocks=true&comments=true&variations=true" \
+    -o "$dest"
+  games=$(grep -c '^\[Event ' "$dest" || true)
+  echo "  Saved ${games} game(s) to ${dest}"
+  DOWNLOADED+=("$dest")
+done
+
+if [ "$IMPORT_OTB" -eq 1 ] && [ "${#DOWNLOADED[@]}" -gt 0 ]; then
+  if command -v fuser >/dev/null 2>&1 && fuser "$OTB_SI5" >/dev/null 2>&1; then
+    echo "NOTE: ${OTB_SI5} is currently open in SCID — import via File -> Import in SCID, or close SCID and re-run." >&2
+    exit 0
+  fi
+
+  SCID_CMD="${SCID_BIN:-$(command -v scidCommunity || command -v scid || true)}"
+  if [ -z "$SCID_CMD" ]; then
+    echo "ERROR: Could not find scidCommunity or scid binary; set SCID_BIN." >&2
+    exit 1
+  fi
+
+  TMP_TCL=$(mktemp /tmp/import-otb-XXXXXX.tcl)
+  trap 'rm -f "$TMP_TCL"' EXIT
+  {
+    if [ -f "$OTB_SI5" ]; then
+      echo "set id [sc_base open SCID5 \"${OTB_SI5}\"]"
+    else
+      echo "set id [sc_base create SCID5 \"${OTB_SI5}\"]"
+    fi
+    for f in "${DOWNLOADED[@]}"; do
+      echo "set r [sc_base import \$id \"${f}\"]"
+      echo "puts \"Imported [lindex \$r 0] game(s) from ${f}\""
+      echo "if {[lindex \$r 1] ne \"\"} { puts \"Warnings: [lindex \$r 1]\" }"
+    done
+    echo "sc_base close \$id"
+    echo "exit 0"
+  } > "$TMP_TCL"
+  "$SCID_CMD" "$TMP_TCL"
+fi

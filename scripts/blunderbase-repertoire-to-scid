@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""Sync Blunderbase White & Black repertoires (via MCP) into SCID .si5 Opening Trainer DBs.
+
+Generates annotated PGNs in <SCID_DIR>/pgn/repertoire_{white,black}.pgn and rebuilds
+<SCID_DIR>/databases/repertoire_{white,black}.si5 with the proper SCID base type
+(17 = Openings for White, 18 = Openings for Black) and W/B game flags so
+Play -> Training -> Openings works immediately.
+"""
+
+import argparse
+import datetime
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.request
+
+
+BASE_TYPES = {"white": 17, "black": 18}
+GAME_FLAGS = {"white": "W", "black": "B"}
+
+
+def load_config_env() -> None:
+    cfg = pathlib.Path(
+        os.environ.get("CHESS_WORKBENCH_CONFIG", "~/.config/chess-workbench/config.env")
+    ).expanduser()
+    if not cfg.exists():
+        return
+    for raw_line in cfg.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        val = os.path.expandvars(val)
+        os.environ.setdefault(key, val)
+
+
+def resolve_scid_bin() -> str:
+    candidates = [
+        os.environ.get("SCID_BIN", ""),
+        shutil.which("scidCommunity") or "",
+        shutil.which("scid") or "",
+        str(pathlib.Path.home() / ".local/bin/scidCommunity"),
+        str(pathlib.Path.home() / ".local/bin/scid"),
+    ]
+    for cand in candidates:
+        if cand and os.path.exists(cand):
+            return cand
+    raise SystemExit("Could not find scidCommunity or scid binary. Set SCID_BIN or add it to PATH.")
+
+
+def load_mcp_credentials(url_arg: str | None, token_arg: str | None) -> tuple[str, str]:
+    url = url_arg or os.environ.get("BLUNDERBASE_MCP_URL") or ""
+    token = (
+        token_arg
+        or os.environ.get("BLUNDERBASE_MCP_TOKEN")
+        or os.environ.get("BLUNDERBASE_MCP_BEARER_KEY")
+        or ""
+    )
+    if url and token:
+        return url, token
+    raise SystemExit(
+        "Missing Blunderbase MCP credentials. Set BLUNDERBASE_MCP_URL and BLUNDERBASE_MCP_TOKEN "
+        "(in env or ~/.config/chess-workbench/config.env), or pass --mcp-url / --mcp-token."
+    )
+
+
+class MCPClient:
+    def __init__(self, url: str, token: str):
+        self.url = url
+        self.token = token
+        self.sid = None
+        self.rid = 0
+
+    def _post(self, payload: dict):
+        headers = {
+            "Authorization": f"Bearer {self.token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        if self.sid:
+            headers["Mcp-Session-Id"] = self.sid
+        req = urllib.request.Request(self.url, data=json.dumps(payload).encode(), headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            if resp.headers.get("Mcp-Session-Id"):
+                self.sid = resp.headers["Mcp-Session-Id"]
+            raw = resp.read().decode("utf-8", errors="replace")
+            if "text/event-stream" in resp.headers.get("Content-Type", ""):
+                last = None
+                for ln in raw.splitlines():
+                    if ln.startswith("data:") and ln[5:].strip():
+                        last = json.loads(ln[5:].strip())
+                return last
+            return json.loads(raw) if raw.strip() else None
+
+    def initialize(self):
+        self.rid += 1
+        self._post(
+            {
+                "jsonrpc": "2.0",
+                "id": self.rid,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "blunderbase-repertoire-to-scid", "version": "1.0"},
+                },
+            }
+        )
+        self._post({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+
+    def call_tool(self, name: str, arguments: dict):
+        self.rid += 1
+        res = self._post(
+            {
+                "jsonrpc": "2.0",
+                "id": self.rid,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            }
+        )
+        if not res or "error" in res:
+            raise RuntimeError(f"MCP error {name}: {res}")
+        txt = "\n".join(c["text"] for c in res["result"]["content"] if c.get("type") == "text").strip()
+        return json.loads(txt) if txt else {}
+
+
+def clean_comment(text: str) -> str:
+    return text.replace("{", "(").replace("}", ")").replace("\n", " ").strip()
+
+
+def format_move_token(node: dict, ply: int, force_num: bool) -> str:
+    move_num = (ply // 2) + 1
+    is_white = (ply % 2) == 0
+    san = node["san"]
+    if is_white:
+        tok = f"{move_num}. {san}"
+    elif force_num:
+        tok = f"{move_num}... {san}"
+    else:
+        tok = san
+    comment = clean_comment(node.get("comment") or "")
+    if comment:
+        tok += f" {{{comment}}}"
+    return tok
+
+
+def render_subtree(nodes: list[dict], ply: int, force_num: bool = False) -> list[str]:
+    if not nodes:
+        return []
+    ordered = sorted(nodes, key=lambda n: (n.get("rank", 0), n.get("id", 0)))
+    main = ordered[0]
+    alts = ordered[1:]
+
+    out = [format_move_token(main, ply, force_num)]
+    had_comment_or_alt = bool(clean_comment(main.get("comment") or ""))
+
+    for alt in alts:
+        alt_tokens = [format_move_token(alt, ply, True)]
+        alt_tokens.extend(
+            render_subtree(
+                alt.get("children") or [],
+                ply + 1,
+                force_num=bool(clean_comment(alt.get("comment") or "")),
+            )
+        )
+        out.append("(" + " ".join(alt_tokens) + ")")
+        had_comment_or_alt = True
+
+    out.extend(render_subtree(main.get("children") or [], ply + 1, force_num=had_comment_or_alt))
+    return out
+
+
+def split_into_games(color: str, root_moves: list[dict], owner: str) -> list[str]:
+    """Create one clean PGN game per major opening chapter."""
+    today = datetime.date.today().strftime("%Y.%m.%d")
+    games = []
+
+    def emit_game(title: str, prefix_nodes: list[dict], branch_node: dict):
+        tokens = []
+        ply = 0
+        for pn in prefix_nodes:
+            tokens.append(format_move_token(pn, ply, force_num=(ply == 0)))
+            ply += 1
+        tokens.append(format_move_token(branch_node, ply, force_num=True))
+        had_c = bool(clean_comment(branch_node.get("comment") or ""))
+        tokens.extend(render_subtree(branch_node.get("children") or [], ply + 1, force_num=had_c))
+
+        white = owner if color == "white" else title
+        black = title if color == "white" else owner
+        headers = [
+            f'[Event "{color.title()} Repertoire: {title}"]',
+            '[Site "Blunderbase Repertoire"]',
+            f'[Date "{today}"]',
+            '[Round "?"]',
+            f'[White "{white}"]',
+            f'[Black "{black}"]',
+            '[Result "*"]',
+        ]
+        games.append("\n".join(headers) + "\n\n" + " ".join(tokens) + " *")
+
+    ordered_roots = sorted(root_moves, key=lambda n: (n.get("rank", 0), n.get("id", 0)))
+    for r in ordered_roots:
+        children = sorted(r.get("children") or [], key=lambda n: (n.get("rank", 0), n.get("id", 0)))
+        if color == "white" and children:
+            # Split White's first move into one chapter per Black reply (e.g. 1. e4 e5, 1. e4 c5)
+            for c in children:
+                emit_game(f"1. {r['san']} {c['san']}", [r], c)
+        else:
+            emit_game(f"1. {r['san']}", [], r)
+
+    return games
+
+
+def rebuild_scid_repertoire(color: str, pgn_path: pathlib.Path, si5_path: pathlib.Path, owner: str) -> bool:
+    if si5_path.exists() and shutil.which("fuser"):
+        proc = subprocess.run(["fuser", str(si5_path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if proc.returncode == 0:
+            print(f"SKIP {si5_path}: currently open in SCID. Close it first and re-run.", file=sys.stderr)
+            return False
+
+    scid_bin = resolve_scid_bin()
+    btype = BASE_TYPES[color]
+    gflag = GAME_FLAGS[color]
+    desc = f"{owner} {color.title()} Repertoire (synced from Blunderbase)".replace('"', "'")
+
+    tcl = f"""
+set dbPath "{si5_path}"
+if {{[file exists $dbPath]}} {{
+    file delete -force $dbPath
+    file delete -force [string replace $dbPath end-3 end ".sg5"]
+    file delete -force [string replace $dbPath end-3 end ".sn5"]
+}}
+set id [sc_base create SCID5 $dbPath]
+set res [sc_base import $id "{pgn_path}"]
+sc_base extra $id type {btype}
+sc_base extra $id description "{desc}"
+set n [sc_base numGames $id]
+if {{$n > 0}} {{
+    sc_base gameflag $id all set {gflag}
+}}
+puts "SCID_{color.upper()}_IMPORTED=[lindex $res 0] TYPE={btype} FLAG={gflag}"
+set warn [lindex $res 1]
+if {{$warn ne ""}} {{
+    puts "SCID_WARNINGS=$warn"
+}}
+sc_base close $id
+exit 0
+"""
+    with tempfile.NamedTemporaryFile("w", suffix=".tcl", delete=False) as tf:
+        tf.write(tcl)
+        tf_path = tf.name
+    try:
+        out = subprocess.run(
+            [scid_bin, tf_path],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        print(out.stdout.strip())
+        if out.stderr.strip():
+            print(out.stderr.strip(), file=sys.stderr)
+        return True
+    finally:
+        os.unlink(tf_path)
+
+
+def main() -> None:
+    load_config_env()
+    scid_dir = pathlib.Path(os.environ.get("SCID_DIR", "~/chess/scid")).expanduser()
+    default_owner = os.environ.get("CHESS_OWNER_NAME", "Player")
+
+    ap = argparse.ArgumentParser(description="Sync Blunderbase repertoires into SCID .si5 databases.")
+    ap.add_argument("--owner", default=default_owner, help=f"Owner display name (default: {default_owner})")
+    ap.add_argument("--scid-dir", type=pathlib.Path, default=scid_dir, help=f"SCID workspace directory (default: {scid_dir})")
+    ap.add_argument("--mcp-url", default=None, help="Blunderbase MCP endpoint URL")
+    ap.add_argument("--mcp-token", default=None, help="Blunderbase MCP bearer token")
+    ap.add_argument("--pgn-only", action="store_true", help="Write PGNs without rebuilding .si5 databases")
+    args = ap.parse_args()
+
+    url, token = load_mcp_credentials(args.mcp_url, args.mcp_token)
+    client = MCPClient(url, token)
+    client.initialize()
+
+    pgn_dir = args.scid_dir / "pgn"
+    db_dir = args.scid_dir / "databases"
+    pgn_dir.mkdir(parents=True, exist_ok=True)
+    db_dir.mkdir(parents=True, exist_ok=True)
+
+    for color in ("white", "black"):
+        rep = client.call_tool("get_repertoire", {"color": color})
+        games = split_into_games(color, rep.get("moves") or [], args.owner)
+        pgn_path = pgn_dir / f"repertoire_{color}.pgn"
+        pgn_path.write_text("\n\n".join(games) + ("\n" if games else ""), encoding="utf-8")
+        print(f"Wrote {len(games)} {color} repertoire chapter(s) to {pgn_path}")
+        if not args.pgn_only and games:
+            rebuild_scid_repertoire(color, pgn_path, db_dir / f"repertoire_{color}.si5", args.owner)
+
+
+if __name__ == "__main__":
+    main()

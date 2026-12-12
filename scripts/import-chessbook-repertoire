@@ -1,0 +1,317 @@
+#!/usr/bin/env python3
+"""Import Chessbook.com White/Black PGN exports into Blunderbase Repertoire via MCP.
+
+Uses uv + python-chess automatically if chess is not installed in the active Python.
+Preserves Chessbook's exact mainline/sideline ordering and move comments.
+"""
+
+import os
+import shutil
+import sys
+
+# Re-exec via uv with python-chess if needed
+try:
+    import chess.pgn  # noqa: F401
+except ImportError:
+    uv = shutil.which("uv") or os.path.expanduser("~/.local/bin/uv")
+    if uv and os.path.exists(uv):
+        os.execv(uv, [uv, "run", "--quiet", "--with", "chess", "python3", *sys.argv])
+    raise SystemExit("Missing python-chess (`pip install chess` or install `uv`).")
+
+import argparse
+import http.client
+import io
+import json
+import pathlib
+import re
+import shlex
+import sqlite3
+import ssl
+import subprocess
+import urllib.parse
+
+
+def load_config_env() -> None:
+    cfg = pathlib.Path(
+        os.environ.get("CHESS_WORKBENCH_CONFIG", "~/.config/chess-workbench/config.env")
+    ).expanduser()
+    if not cfg.exists():
+        return
+    for raw_line in cfg.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        val = os.path.expandvars(val)
+        os.environ.setdefault(key, val)
+
+
+def load_mcp_credentials(url_arg: str | None, token_arg: str | None) -> tuple[str, str]:
+    url = url_arg or os.environ.get("BLUNDERBASE_MCP_URL") or ""
+    token = (
+        token_arg
+        or os.environ.get("BLUNDERBASE_MCP_TOKEN")
+        or os.environ.get("BLUNDERBASE_MCP_BEARER_KEY")
+        or ""
+    )
+    if url and token:
+        return url, token
+    raise SystemExit(
+        "Missing Blunderbase MCP credentials. Set BLUNDERBASE_MCP_URL and BLUNDERBASE_MCP_TOKEN "
+        "(in env or ~/.config/chess-workbench/config.env), or pass --mcp-url / --mcp-token."
+    )
+
+
+class KeepAliveMCP:
+    def __init__(self, url: str, token: str):
+        parsed = urllib.parse.urlparse(url)
+        self.scheme = parsed.scheme
+        self.host = parsed.hostname
+        self.port = parsed.port or (443 if self.scheme == "https" else 80)
+        self.path = parsed.path or "/mcp"
+        self.token = token
+        self.sid = None
+        self.rid = 0
+        self.conn = None
+        self._connect()
+
+    def _connect(self):
+        if self.conn:
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+        if self.scheme == "https":
+            self.conn = http.client.HTTPSConnection(
+                self.host, self.port, timeout=30, context=ssl.create_default_context()
+            )
+        else:
+            self.conn = http.client.HTTPConnection(self.host, self.port, timeout=30)
+
+    def _post(self, payload: dict):
+        body = json.dumps(payload).encode("utf-8")
+        headers = {
+            "Authorization": f"Bearer {self.token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "Connection": "keep-alive",
+        }
+        if self.sid:
+            headers["Mcp-Session-Id"] = self.sid
+
+        for attempt in range(2):
+            try:
+                self.conn.request("POST", self.path, body=body, headers=headers)
+                resp = self.conn.getresponse()
+                raw = resp.read().decode("utf-8", errors="replace")
+                if resp.status >= 400:
+                    raise RuntimeError(f"HTTP {resp.status}: {raw[:300]}")
+                sid = resp.getheader("Mcp-Session-Id")
+                if sid:
+                    self.sid = sid
+                ctype = resp.getheader("Content-Type") or ""
+                if "text/event-stream" in ctype:
+                    last = None
+                    for ln in raw.splitlines():
+                        if ln.startswith("data:") and ln[5:].strip():
+                            last = json.loads(ln[5:].strip())
+                    return last
+                return json.loads(raw) if raw.strip() else None
+            except (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError):
+                if attempt == 0:
+                    self._connect()
+                    continue
+                raise
+
+    def initialize(self):
+        self.rid += 1
+        self._post(
+            {
+                "jsonrpc": "2.0",
+                "id": self.rid,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "import-chessbook-repertoire", "version": "1.0"},
+                },
+            }
+        )
+        self._post({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+
+    def call_tool(self, name: str, arguments: dict):
+        self.rid += 1
+        res = self._post(
+            {
+                "jsonrpc": "2.0",
+                "id": self.rid,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            }
+        )
+        if not res or "error" in res:
+            raise RuntimeError(f"MCP error calling {name}: {res}")
+        if res.get("result", {}).get("isError"):
+            raise RuntimeError(f"Tool error calling {name}: {res}")
+        txt = "\n".join(c["text"] for c in res["result"]["content"] if c.get("type") == "text").strip()
+        return json.loads(txt) if txt else {}
+
+
+def node_comment(node) -> str:
+    cm = getattr(node, "comment", None)
+    if cm is None:
+        cms = getattr(node, "comments", None) or []
+        cm = " ".join(str(x).strip() for x in cms if str(x).strip())
+    return re.sub(r"\s+", " ", (cm or "")).strip()
+
+
+def extract_pgn_tree(pgn_path: pathlib.Path):
+    """Return (leaf_uci_lines, comments_by_prefix_tuple) preserving mainline-first DFS order."""
+    txt = pgn_path.read_text(encoding="utf-8", errors="replace")
+    stream = io.StringIO(txt)
+    leaf_lines = []
+    comments = {}
+
+    while True:
+        game = chess.pgn.read_game(stream)
+        if game is None:
+            break
+
+        def dfs(node, path):
+            if node.move is not None:
+                path = path + (node.move.uci(),)
+                cm = node_comment(node)
+                if cm and path not in comments:
+                    comments[path] = cm
+            if not node.variations:
+                if path:
+                    leaf_lines.append(list(path))
+            else:
+                for child in node.variations:
+                    dfs(child, path)
+
+        dfs(game, ())
+
+    return leaf_lines, comments
+
+
+def clear_blunderbase_repertoire(
+    colors: list[str], host: str, container: str, db_path: pathlib.Path | None
+) -> None:
+    if db_path:
+        conn = sqlite3.connect(str(db_path))
+        q = "DELETE FROM repertoire_moves WHERE color IN (" + ",".join("?" * len(colors)) + ")"
+        n = conn.execute(q, colors).rowcount
+        conn.commit()
+        conn.close()
+        print("Cleared", n, "existing repertoire rows for", colors)
+        return
+
+    py_script = (
+        "import sqlite3, sys\n"
+        "colors = sys.argv[1:]\n"
+        "c = sqlite3.connect('/data/blunderbase.db')\n"
+        "q = 'DELETE FROM repertoire_moves WHERE color IN (' + ','.join('?'*len(colors)) + ')'\n"
+        "n = c.execute(q, colors).rowcount\n"
+        "c.commit()\n"
+        "print('Cleared', n, 'existing repertoire rows for', colors)\n"
+    )
+    if host in ("", "local", "localhost"):
+        cmd = ["docker", "exec", "-i", container, "python3", "-", *colors]
+    else:
+        color_args = " ".join(shlex.quote(c) for c in colors)
+        cmd = [
+            "ssh",
+            "-o",
+            "BatchMode=yes",
+            host,
+            f"docker exec -i {shlex.quote(container)} python3 - {color_args}",
+        ]
+    subprocess.run(cmd, input=py_script, text=True, check=True)
+
+
+def main() -> None:
+    load_config_env()
+    scid_dir = pathlib.Path(os.environ.get("SCID_DIR", "~/chess/scid")).expanduser()
+    default_host = os.environ.get("BLUNDERBASE_HOST", "local")
+    default_container = os.environ.get("BLUNDERBASE_CONTAINER", "blunderbase")
+    default_db = os.environ.get("BLUNDERBASE_DB_PATH") or None
+
+    ap = argparse.ArgumentParser(description="Import Chessbook PGN(s) into Blunderbase Repertoire & sync SCID.")
+    ap.add_argument("--white", type=pathlib.Path, help="Chessbook White openings PGN")
+    ap.add_argument("--black", type=pathlib.Path, help="Chessbook Black openings PGN")
+    ap.add_argument("--replace", action="store_true", help="Clear existing Blunderbase repertoire for given color(s) before import")
+    ap.add_argument("--no-scid-sync", action="store_true", help="Do not run blunderbase-repertoire-to-scid after import")
+    ap.add_argument("--scid-dir", type=pathlib.Path, default=scid_dir, help=f"SCID workspace directory (default: {scid_dir})")
+    ap.add_argument(
+        "--db",
+        type=pathlib.Path,
+        default=pathlib.Path(default_db).expanduser() if default_db else None,
+        help="Path to local blunderbase.db (used with --replace)",
+    )
+    ap.add_argument("--host", default=default_host, help=f"SSH host for --replace, or 'local' (default: {default_host})")
+    ap.add_argument("--container", default=default_container, help=f"Docker container for --replace (default: {default_container})")
+    ap.add_argument("--mcp-url", default=None, help="Blunderbase MCP endpoint URL")
+    ap.add_argument("--mcp-token", default=None, help="Blunderbase MCP bearer token")
+    args = ap.parse_args()
+
+    targets = []
+    if args.white:
+        targets.append(("white", args.white))
+    if args.black:
+        targets.append(("black", args.black))
+    if not targets:
+        raise SystemExit("Provide at least one of --white or --black.")
+
+    if args.replace:
+        clear_blunderbase_repertoire([c for c, _ in targets], args.host, args.container, args.db)
+
+    url, token = load_mcp_credentials(args.mcp_url, args.mcp_token)
+    mcp = KeepAliveMCP(url, token)
+    mcp.initialize()
+
+    archive_dir = args.scid_dir / "pgn"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+
+    for color, pgn_path in targets:
+        dest = archive_dir / f"chessbook_{color}.pgn"
+        dest.write_text(pgn_path.read_text(encoding="utf-8", errors="replace"), encoding="utf-8")
+
+        leaves, comments = extract_pgn_tree(pgn_path)
+        created = 0
+        for line in leaves:
+            res = mcp.call_tool("add_repertoire_line", {"color": color, "ucis": line})
+            created += res.get("created", 0)
+
+        tree = mcp.call_tool("get_repertoire", {"color": color})
+        path_to_id = {}
+
+        def index_tree(nodes, prefix):
+            for n in nodes:
+                p = prefix + (n["uci"],)
+                path_to_id[p] = n["id"]
+                index_tree(n.get("children") or [], p)
+
+        index_tree(tree.get("moves") or [], ())
+
+        c_set = 0
+        for prefix, text in comments.items():
+            mid = path_to_id.get(prefix)
+            if mid is not None:
+                mcp.call_tool("set_repertoire_comment", {"move_id": mid, "comment": text})
+                c_set += 1
+
+        print(f"{color}: imported {len(leaves)} leaf lines ({created} moves created, {len(path_to_id)} total nodes, {c_set} comments)")
+
+    if not args.no_scid_sync:
+        sibling = pathlib.Path(__file__).resolve().parent / "blunderbase-repertoire-to-scid"
+        sync_bin = str(sibling) if sibling.exists() else (shutil.which("blunderbase-repertoire-to-scid") or "blunderbase-repertoire-to-scid")
+        subprocess.run([sync_bin, "--scid-dir", str(args.scid_dir)], check=True)
+
+
+if __name__ == "__main__":
+    main()

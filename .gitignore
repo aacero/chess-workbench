@@ -1,0 +1,31 @@
+# Local configuration & secrets (never commit)
+config.env
+.env
+*.local.env
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+dist/
+build/
+.pytest_cache/
+
+# Chess artifacts / scratch data
+*.si5
+*.sg5
+*.sn5
+*.si4
+*.sg4
+*.sn4
+*.lock
+*.pgn
+*.db
+*.db-wal
+*.db-shm
+
+# OS / editors
+.DS_Store
+*.swp
+*~

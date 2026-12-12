@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Safe rsync backup of personal SCID databases, PGNs, books, and config.
+# Defers cleanly if SCID, scidCommunity, or scid-web is running so open
+# .si5/.sg5/.sn5 files are never copied mid-write, and excludes huge
+# re-downloadable reference mega-databases & Syzygy tablebases.
+
+CFG="${CHESS_WORKBENCH_CONFIG:-$HOME/.config/chess-workbench/config.env}"
+# shellcheck disable=SC1090
+[ -f "$CFG" ] && source "$CFG"
+
+if pgrep -x scid >/dev/null 2>&1 || pgrep -x scidCommunity >/dev/null 2>&1 || pgrep -x scid-web >/dev/null 2>&1; then
+  echo "SCID or scid-web is currently running; deferring backup to avoid copying open .si5 files." >&2
+  exit 0
+fi
+
+SRC_DB="${SCID_DIR:-$HOME/chess/scid}"
+SRC_CFG="${SCID_CONFIG_DIR:-$HOME/.scid5.1/config}"
+BACKUP_TARGET="${SCID_BACKUP_TARGET:-}"
+
+if [ -z "$BACKUP_TARGET" ]; then
+  echo "ERROR: Set SCID_BACKUP_TARGET (e.g. user@backup-host:~/backups/scid) in config.env or env." >&2
+  exit 1
+fi
+
+mkdir -p "$SRC_DB" "$SRC_CFG"
+
+SSH_CMD="ssh -o BatchMode=yes -o ConnectTimeout=10"
+
+rsync -az --delete \
+  --exclude '*.lock' \
+  --exclude 'tablebases/' \
+  --exclude 'reference/' \
+  --exclude '*GigaBase*' \
+  --exclude '*Gigabase*' \
+  --exclude '*caissabase*' \
+  -e "$SSH_CMD" \
+  "$SRC_DB/" "${BACKUP_TARGET%/}/scid/"
+
+rsync -az --delete \
+  -e "$SSH_CMD" \
+  "$SRC_CFG/" "${BACKUP_TARGET%/}/config/"
+
+echo "SCID backup synced to ${BACKUP_TARGET}"
+
+# Optionally mirror personal databases to the read-only scid-web host as well
+SYNC_BIN="$(dirname "$0")/scid-sync-to-server"
+if [ -n "${SCID_WEB_SYNC_HOST:-}" ] && [ -x "$SYNC_BIN" ]; then
+  "$SYNC_BIN"
+fi

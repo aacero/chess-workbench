@@ -1,0 +1,333 @@
+#!/usr/bin/env python3
+"""Export online games from Blunderbase into SCID .si5 databases by time control.
+
+Buckets standard online owner games (excluding source='pgn' OTB imports and
+Lichess AI practice games by default) into three SCID databases:
+  - online_blitz     (blitz, plus bullet/ultrabullet if any)
+  - online_rapid     (rapid)
+  - online_classical (catch-all for classical, correspondence, and longer speeds)
+
+Reads Blunderbase's SQLite DB read-only (directly from a local file, via local
+Docker, or via SSH + Docker) and only rebuilds .si5 databases when their
+exported PGN actually changes (or .si5 is missing/out-of-date).
+"""
+
+import argparse
+import json
+import os
+import pathlib
+import re
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+
+
+STD_START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+BUCKETS = ("online_blitz", "online_rapid", "online_classical")
+
+
+def load_config_env() -> None:
+    cfg = pathlib.Path(
+        os.environ.get("CHESS_WORKBENCH_CONFIG", "~/.config/chess-workbench/config.env")
+    ).expanduser()
+    if not cfg.exists():
+        return
+    for raw_line in cfg.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        val = os.path.expandvars(val)
+        os.environ.setdefault(key, val)
+
+
+def resolve_scid_bin() -> str:
+    candidates = [
+        os.environ.get("SCID_BIN", ""),
+        shutil.which("scidCommunity") or "",
+        shutil.which("scid") or "",
+        str(pathlib.Path.home() / ".local/bin/scidCommunity"),
+        str(pathlib.Path.home() / ".local/bin/scid"),
+    ]
+    for cand in candidates:
+        if cand and os.path.exists(cand):
+            return cand
+    raise SystemExit("Could not find scidCommunity or scid binary. Set SCID_BIN or add it to PATH.")
+
+
+REMOTE_QUERY_PY = r"""
+import json, sqlite3, sys
+include_ai = sys.argv[1] == "1"
+include_variants = sys.argv[2] == "1"
+db_path = sys.argv[3] if len(sys.argv) > 3 else "/data/blunderbase.db"
+conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+cur = conn.execute(
+    '''
+    SELECT id, source, speed, variant, white_name, black_name, played_at, pgn
+    FROM games
+    WHERE is_owner_game = 1
+      AND source != 'pgn'
+      AND pgn IS NOT NULL
+      AND length(trim(pgn)) > 0
+    ORDER BY played_at ASC, id ASC
+    '''
+)
+out = []
+for gid, source, speed, variant, white, black, played_at, pgn in cur:
+    v = (variant or "standard").strip().lower()
+    if not include_variants and v != "standard":
+        continue
+    if not include_ai:
+        w = (white or "").lower()
+        b = (black or "").lower()
+        if "lichess ai" in w or "lichess ai" in b or v == "from position":
+            continue
+    out.append({
+        "id": gid,
+        "source": source or "",
+        "speed": (speed or "").strip().lower(),
+        "variant": v,
+        "played_at": played_at or "",
+        "pgn": pgn,
+    })
+json.dump(out, sys.stdout)
+"""
+
+
+def classify_bucket(speed: str) -> str:
+    if speed in ("blitz", "bullet", "ultrabullet"):
+        return "online_blitz"
+    if speed == "rapid":
+        return "online_rapid"
+    return "online_classical"
+
+
+def clean_pgn(raw_pgn: str) -> str:
+    text = raw_pgn.replace("\r\n", "\n").replace("\r", "\n").strip()
+    # Strip redundant SetUp/FEN tags when FEN is the standard starting position
+    # so SCID doesn't flag normal Chess.com daily/online games as non-standard starts.
+    if f'[FEN "{STD_START_FEN}"]' in text:
+        text = re.sub(r'^\[SetUp "1"\]\n', "", text, flags=re.M)
+        text = re.sub(
+            rf'^\[FEN "{re.escape(STD_START_FEN)}"\]\n', "", text, flags=re.M
+        )
+    return text.strip()
+
+
+def fetch_games_local_sqlite(
+    db_path: pathlib.Path, include_ai: bool, include_variants: bool
+) -> list[dict]:
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    cur = conn.execute(
+        """
+        SELECT id, source, speed, variant, white_name, black_name, played_at, pgn
+        FROM games
+        WHERE is_owner_game = 1
+          AND source != 'pgn'
+          AND pgn IS NOT NULL
+          AND length(trim(pgn)) > 0
+        ORDER BY played_at ASC, id ASC
+        """
+    )
+    out = []
+    for gid, source, speed, variant, white, black, played_at, pgn in cur:
+        v = (variant or "standard").strip().lower()
+        if not include_variants and v != "standard":
+            continue
+        if not include_ai:
+            w = (white or "").lower()
+            b = (black or "").lower()
+            if "lichess ai" in w or "lichess ai" in b or v == "from position":
+                continue
+        out.append(
+            {
+                "id": gid,
+                "source": source or "",
+                "speed": (speed or "").strip().lower(),
+                "variant": v,
+                "played_at": played_at or "",
+                "pgn": pgn,
+            }
+        )
+    conn.close()
+    return out
+
+
+def fetch_games_from_blunderbase(
+    host: str,
+    container: str,
+    db_path: pathlib.Path | None,
+    include_ai: bool,
+    include_variants: bool,
+) -> list[dict]:
+    if db_path:
+        return fetch_games_local_sqlite(db_path, include_ai, include_variants)
+
+    ai_flag = "1" if include_ai else "0"
+    var_flag = "1" if include_variants else "0"
+
+    if host in ("", "local", "localhost"):
+        cmd = ["docker", "exec", "-i", container, "python3", "-", ai_flag, var_flag]
+    else:
+        remote_cmd = (
+            f"docker exec -i {shlex.quote(container)} python3 - {ai_flag} {var_flag}"
+        )
+        cmd = ["ssh", "-o", "BatchMode=yes", host, remote_cmd]
+
+    res = subprocess.run(
+        cmd,
+        input=REMOTE_QUERY_PY,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    return json.loads(res.stdout)
+
+
+def import_to_scid(pgn_path: pathlib.Path, si5_path: pathlib.Path) -> bool:
+    if si5_path.exists() and shutil.which("fuser"):
+        proc = subprocess.run(
+            ["fuser", str(si5_path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if proc.returncode == 0:
+            print(
+                f"SKIP SCID import: {si5_path} is currently open in SCID. Close it first.",
+                file=sys.stderr,
+            )
+            return False
+
+    scid_bin = resolve_scid_bin()
+    tcl = f"""
+set dbPath "{si5_path}"
+if {{[file exists $dbPath]}} {{
+    file delete -force $dbPath
+    file delete -force [string replace $dbPath end-3 end ".sg5"]
+    file delete -force [string replace $dbPath end-3 end ".sn5"]
+}}
+set id [sc_base create SCID5 $dbPath]
+set res [sc_base import $id "{pgn_path}"]
+puts "SCID_IMPORTED=[lindex $res 0]"
+set warn [lindex $res 1]
+if {{$warn ne ""}} {{
+    puts "SCID_WARNINGS=$warn"
+}}
+sc_base close $id
+exit 0
+"""
+    with tempfile.NamedTemporaryFile("w", suffix=".tcl", delete=False) as tf:
+        tf.write(tcl)
+        tf_path = tf.name
+    try:
+        out = subprocess.run(
+            [scid_bin, tf_path],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        if out.stdout.strip():
+            print(out.stdout.strip())
+        if out.stderr.strip():
+            print(out.stderr.strip(), file=sys.stderr)
+        return True
+    finally:
+        os.unlink(tf_path)
+
+
+def main() -> None:
+    load_config_env()
+    scid_dir = pathlib.Path(os.environ.get("SCID_DIR", "~/chess/scid")).expanduser()
+    default_host = os.environ.get("BLUNDERBASE_HOST", "local")
+    default_container = os.environ.get("BLUNDERBASE_CONTAINER", "blunderbase")
+    default_db = os.environ.get("BLUNDERBASE_DB_PATH") or None
+
+    ap = argparse.ArgumentParser(
+        description="Export Blunderbase online games into SCID blitz/rapid/classical databases."
+    )
+    ap.add_argument(
+        "--db",
+        type=pathlib.Path,
+        default=pathlib.Path(default_db).expanduser() if default_db else None,
+        help="Path to local blunderbase.db SQLite file (bypasses Docker/SSH)",
+    )
+    ap.add_argument(
+        "--host",
+        default=default_host,
+        help=f"SSH host running Blunderbase Docker container, or 'local' (default: {default_host})",
+    )
+    ap.add_argument(
+        "--container",
+        default=default_container,
+        help=f"Docker container name (default: {default_container})",
+    )
+    ap.add_argument(
+        "--scid-dir",
+        type=pathlib.Path,
+        default=scid_dir,
+        help=f"SCID workspace directory containing pgn/ and databases/ (default: {scid_dir})",
+    )
+    ap.add_argument("--include-ai", action="store_true", help="Include Lichess AI / from-position practice games")
+    ap.add_argument("--include-variants", action="store_true", help="Include non-standard variants (e.g. chess960)")
+    ap.add_argument("--import-si5", action="store_true", help="Rebuild changed .si5 databases in <scid-dir>/databases/")
+    ap.add_argument("--force", action="store_true", help="Force rewrite PGN and rebuild .si5 even if unchanged")
+    ap.add_argument(
+        "--only",
+        choices=BUCKETS,
+        action="append",
+        help="Limit export to specific bucket(s); repeatable",
+    )
+    args = ap.parse_args()
+
+    games = fetch_games_from_blunderbase(
+        args.host, args.container, args.db, args.include_ai, args.include_variants
+    )
+
+    grouped: dict[str, list[str]] = {b: [] for b in BUCKETS}
+    for g in games:
+        bucket = classify_bucket(g["speed"])
+        grouped[bucket].append(clean_pgn(g["pgn"]))
+
+    pgn_dir = args.scid_dir / "pgn"
+    db_dir = args.scid_dir / "databases"
+    target_buckets = args.only if args.only else list(BUCKETS)
+    pgn_dir.mkdir(parents=True, exist_ok=True)
+    db_dir.mkdir(parents=True, exist_ok=True)
+
+    for bucket in target_buckets:
+        pgns = grouped[bucket]
+        pgn_path = pgn_dir / f"{bucket}.pgn"
+        si5_path = db_dir / f"{bucket}.si5"
+        content = ("\n\n".join(pgns) + "\n") if pgns else ""
+
+        existing = pgn_path.read_text(encoding="utf-8") if pgn_path.exists() else None
+        changed = args.force or (existing != content)
+        if changed:
+            pgn_path.write_text(content, encoding="utf-8")
+
+        imported = False
+        if args.import_si5 and pgns:
+            needs_import = (
+                args.force
+                or changed
+                or not si5_path.exists()
+                or (pgn_path.exists() and pgn_path.stat().st_mtime > si5_path.stat().st_mtime)
+            )
+            if needs_import:
+                imported = import_to_scid(pgn_path, si5_path)
+
+        print(
+            f"DB={bucket} GAMES={len(pgns)} CHANGED={int(changed)} IMPORTED={int(imported)}"
+        )
+
+
+if __name__ == "__main__":
+    main()

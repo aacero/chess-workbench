@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Example: expose a remote Stockfish binary over SSH as a local UCI engine in SCID.
+# Copy to ~/.local/bin/sf-remote-uci, edit host + binary path, chmod +x, and add
+# it in SCID under Tools -> Analysis Engines -> New.
+exec ssh -o BatchMode=yes -o ConnectTimeout=8 chess-server /path/to/stockfish

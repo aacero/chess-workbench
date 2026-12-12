@@ -1,0 +1,9 @@
+[Unit]
+Description=Weekly Blunderbase -> SCID online games refresh
+
+[Timer]
+OnCalendar=Sun *-*-* 13:16:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

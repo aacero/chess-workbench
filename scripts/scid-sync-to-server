@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Single-writer rsync mirror: pushes personal SCID databases & opening books
+# from the desktop workstation to a read-only scid-web host, restarting the
+# remote scid-web systemd user service ONLY when files actually changed.
+
+CFG="${CHESS_WORKBENCH_CONFIG:-$HOME/.config/chess-workbench/config.env}"
+# shellcheck disable=SC1090
+[ -f "$CFG" ] && source "$CFG"
+
+SCID_DIR="${SCID_DIR:-$HOME/chess/scid}"
+SYNC_HOST="${SCID_WEB_SYNC_HOST:-}"
+REMOTE_DIR="${SCID_WEB_REMOTE_DIR:-~/scid-web/data}"
+REMOTE_SVC="${SCID_WEB_SERVICE:-scid-web.service}"
+
+if [ -z "$SYNC_HOST" ]; then
+  echo "SCID_WEB_SYNC_HOST is not set; skipping scid-web mirror sync." >&2
+  exit 0
+fi
+
+SSH_OPTS="-o BatchMode=yes -o ConnectTimeout=10"
+
+changes_db="$(rsync -az --delete --itemize-changes --exclude '*.lock' \
+  -e "ssh $SSH_OPTS" \
+  "$SCID_DIR/databases/" "${SYNC_HOST}:${REMOTE_DIR}/databases/")"
+
+changes_books=""
+if [ -d "$SCID_DIR/books" ]; then
+  changes_books="$(rsync -az --delete --itemize-changes --exclude '*.lock' \
+    -e "ssh $SSH_OPTS" \
+    "$SCID_DIR/books/" "${SYNC_HOST}:${REMOTE_DIR}/books/")"
+fi
+
+if [ -n "$changes_db" ] || [ -n "$changes_books" ]; then
+  [ -n "$changes_db" ] && printf '%s\n' "$changes_db"
+  [ -n "$changes_books" ] && printf '%s\n' "$changes_books"
+  if [ -n "$REMOTE_SVC" ]; then
+    # shellcheck disable=SC2086
+    ssh $SSH_OPTS "$SYNC_HOST" "systemctl --user restart '$REMOTE_SVC' && systemctl --user is-active '$REMOTE_SVC'"
+  fi
+  echo "Synced personal SCID databases to ${SYNC_HOST} and restarted ${REMOTE_SVC}."
+else
+  echo "No SCID database/book changes; skipped ${SYNC_HOST} restart."
+fi

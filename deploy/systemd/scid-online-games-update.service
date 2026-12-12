@@ -1,0 +1,8 @@
+[Unit]
+Description=Export Blunderbase online games into SCID .si5 databases
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/scid-update-online-games.sh

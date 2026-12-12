@@ -1,0 +1,611 @@
+#!/usr/bin/env python3
+"""Export your worst blunders from Blunderbase to a SCID-ready drill PGN / .si5 deck.
+
+Supports two data sources:
+  - `db`: Read-only SQLite query (local file, local Docker, or SSH + Docker)
+    enabling `--max-per-game` and `--since` filters plus Stockfish + Maia3 details.
+  - `mcp`: Blunderbase Streamable HTTP MCP endpoint (`BLUNDERBASE_MCP_URL` +
+    `BLUNDERBASE_MCP_TOKEN`), great when you only want the single worst moment per game.
+
+Deduplicates positions by 4-field FEN when `--append` is used so weekly updates
+grow your drill deck without creating duplicate puzzles.
+"""
+
+import argparse
+import json
+import os
+import pathlib
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.request
+
+
+def load_config_env() -> None:
+    cfg = pathlib.Path(
+        os.environ.get("CHESS_WORKBENCH_CONFIG", "~/.config/chess-workbench/config.env")
+    ).expanduser()
+    if not cfg.exists():
+        return
+    for raw_line in cfg.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        val = os.path.expandvars(val)
+        os.environ.setdefault(key, val)
+
+
+def resolve_scid_bin() -> str:
+    candidates = [
+        os.environ.get("SCID_BIN", ""),
+        shutil.which("scidCommunity") or "",
+        shutil.which("scid") or "",
+        str(pathlib.Path.home() / ".local/bin/scidCommunity"),
+        str(pathlib.Path.home() / ".local/bin/scid"),
+    ]
+    for cand in candidates:
+        if cand and os.path.exists(cand):
+            return cand
+    raise SystemExit("Could not find scidCommunity or scid binary. Set SCID_BIN or add it to PATH.")
+
+
+REMOTE_MOMENTS_PY = r"""
+import datetime, json, sqlite3, sys
+import chess
+
+cfg = json.loads(sys.argv[1])
+min_win_loss = float(cfg["min_win_loss"])
+max_per_game = int(cfg["max_per_game"])
+limit = int(cfg["amount"])
+include_ai = bool(cfg["include_ai"])
+since = cfg.get("since")
+days = cfg.get("days")
+db_path = cfg.get("db_path") or "/data/blunderbase.db"
+
+cutoffs = []
+if since:
+    cutoffs.append(since)
+if days is not None:
+    dt = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=int(days))).strftime("%Y-%m-%d %H:%M:%S")
+    cutoffs.append(dt)
+effective_since = max(cutoffs) if cutoffs else None
+
+PIECE_VALUES = {"q": 9, "r": 5, "b": 3, "n": 3}
+def phase_of(fen, ply):
+    if fen:
+        placement = fen.split(" ", 1)[0].lower()
+        mat = sum(v * placement.count(p) for p, v in PIECE_VALUES.items())
+        if mat <= 14:
+            return "endgame"
+    return "opening" if ply < 24 else "middlegame"
+
+con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+con.row_factory = sqlite3.Row
+
+where = [
+    "g.is_owner_game = 1",
+    "((g.owner_color = 'white' AND instr(p.fen, ' w ') > 0) OR (g.owner_color = 'black' AND instr(p.fen, ' b ') > 0))",
+    "me.win_loss >= ?",
+    "me.best_move_uci IS NOT NULL",
+    "me.best_move_uci != ''",
+]
+params = [min_win_loss]
+
+if not include_ai:
+    where.append("g.variant = 'standard'")
+    where.append("lower(COALESCE(g.white_name, '')) NOT LIKE '%lichess ai%'")
+    where.append("lower(COALESCE(g.black_name, '')) NOT LIKE '%lichess ai%'")
+
+if effective_since:
+    where.append("g.played_at >= ?")
+    params.append(effective_since)
+
+rn_filter = "WHERE rn <= ?" if max_per_game > 0 else ""
+if max_per_game > 0:
+    params.append(max_per_game)
+params.append(limit)
+
+sql = f'''
+    WITH latest_sf AS (
+        SELECT game_id, MAX(id) AS run_id
+        FROM analysis_runs
+        WHERE maia_only = 0 AND status = 'done'
+        GROUP BY game_id
+    ),
+    latest_maia AS (
+        SELECT game_id, MAX(id) AS run_id
+        FROM analysis_runs
+        WHERE status = 'done'
+        GROUP BY game_id
+    ),
+    ranked AS (
+        SELECT
+            g.id AS game_id, g.source, g.speed, g.time_control, g.eco, g.opening_name,
+            g.played_at, g.owner_color, g.white_name, g.black_name, g.white_rating, g.black_rating,
+            g.variant, COALESCE(g.ply_offset, 0) AS ply_offset,
+            me.ply, me.move_san, me.win_loss, me.best_move_uci, me.best_lines,
+            COALESCE(mm.maia_policy, me.maia_policy) AS maia_policy,
+            p.fen,
+            ROW_NUMBER() OVER (PARTITION BY g.id ORDER BY me.win_loss DESC, me.ply ASC) AS rn
+        FROM move_evals me
+        JOIN latest_sf sf ON me.run_id = sf.run_id
+        JOIN games g ON sf.game_id = g.id
+        JOIN positions p ON me.position_id = p.id
+        LEFT JOIN latest_maia lm ON lm.game_id = g.id
+        LEFT JOIN move_evals mm ON mm.run_id = lm.run_id AND mm.ply = me.ply
+        WHERE {" AND ".join(where)}
+    )
+    SELECT * FROM ranked
+    {rn_filter}
+    ORDER BY win_loss DESC, played_at DESC, game_id DESC, ply ASC
+    LIMIT ?
+'''
+
+moments = []
+for r in con.execute(sql, params):
+    fen = r["fen"]
+    try:
+        board = chess.Board(fen)
+        best_san = board.san(chess.Move.from_uci(r["best_move_uci"]))
+    except Exception:
+        continue
+    color = r["owner_color"] or ("white" if board.turn == chess.WHITE else "black")
+    opponent = r["black_name"] if color == "white" else r["white_name"]
+    rating = r["white_rating"] if color == "white" else r["black_rating"]
+    opp_rating = r["black_rating"] if color == "white" else r["white_rating"]
+    move_num = (int(r["ply"]) + int(r["ply_offset"])) // 2 + 1
+    best_lines = json.loads(r["best_lines"]) if r["best_lines"] else []
+    maia = json.loads(r["maia_policy"]) if r["maia_policy"] else {}
+    moments.append({
+        "ply": int(r["ply"]),
+        "move_number": move_num,
+        "san": r["move_san"] or "",
+        "win_loss": float(r["win_loss"] or 0.0),
+        "best_move_uci": r["best_move_uci"],
+        "best_move_san": best_san,
+        "phase": phase_of(fen, int(r["ply"])),
+        "fen": fen,
+        "detail_move": {"best_lines": best_lines, "maia": maia},
+        "game": {
+            "id": r["game_id"],
+            "source": r["source"] or "blunderbase",
+            "played_at": r["played_at"] or "",
+            "color": color,
+            "opponent": opponent or "Opponent",
+            "rating": rating,
+            "opponent_rating": opp_rating,
+            "speed": r["speed"] or "",
+            "time_control": r["time_control"] or "",
+            "eco": r["eco"] or "",
+            "opening": r["opening_name"] or "",
+            "variant": r["variant"] or "standard",
+        },
+    })
+print(json.dumps({"moments": moments}))
+"""
+
+
+def load_mcp_credentials(url_arg: str | None, token_arg: str | None) -> tuple[str, str]:
+    url = url_arg or os.environ.get("BLUNDERBASE_MCP_URL") or ""
+    token = (
+        token_arg
+        or os.environ.get("BLUNDERBASE_MCP_TOKEN")
+        or os.environ.get("BLUNDERBASE_MCP_BEARER_KEY")
+        or ""
+    )
+    if url and token:
+        return url, token
+    raise SystemExit(
+        "Missing Blunderbase MCP credentials. Set BLUNDERBASE_MCP_URL and BLUNDERBASE_MCP_TOKEN "
+        "(in env or ~/.config/chess-workbench/config.env), or pass --mcp-url / --mcp-token."
+    )
+
+
+class MCPClient:
+    def __init__(self, url: str, token: str):
+        self.url = url
+        self.token = token
+        self.session_id = None
+        self._id = 0
+
+    def _post(self, payload: dict):
+        body = json.dumps(payload).encode("utf-8")
+        headers = {
+            "Authorization": f"Bearer {self.token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        if self.session_id:
+            headers["Mcp-Session-Id"] = self.session_id
+        req = urllib.request.Request(self.url, data=body, headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            sid = resp.headers.get("Mcp-Session-Id")
+            if sid:
+                self.session_id = sid
+            ctype = resp.headers.get("Content-Type", "")
+            raw = resp.read().decode("utf-8", errors="replace")
+            if "text/event-stream" in ctype:
+                last_data = None
+                for line in raw.splitlines():
+                    if line.startswith("data:"):
+                        chunk = line[5:].strip()
+                        if chunk:
+                            last_data = json.loads(chunk)
+                return last_data
+            return json.loads(raw) if raw.strip() else None
+
+    def initialize(self):
+        self._id += 1
+        self._post(
+            {
+                "jsonrpc": "2.0",
+                "id": self._id,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "blunderbase-to-scid-drills", "version": "1.0"},
+                },
+            }
+        )
+        self._post({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+
+    def call_tool(self, name: str, arguments: dict):
+        self._id += 1
+        res = self._post(
+            {
+                "jsonrpc": "2.0",
+                "id": self._id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            }
+        )
+        if not res or "error" in res:
+            raise RuntimeError(f"MCP error calling {name}: {res}")
+        content = res.get("result", {}).get("content", [])
+        texts = [c.get("text", "") for c in content if c.get("type") == "text"]
+        joined = "\n".join(texts).strip()
+        return json.loads(joined) if joined else {}
+
+
+def escape_pgn(val: str) -> str:
+    return str(val).replace("\\", "\\\\").replace('"', "'").replace("\n", " ").strip()
+
+
+def format_eval(line: dict, side_to_move: str = "w") -> str:
+    if not line:
+        return ""
+    if line.get("mate") is not None:
+        m = line["mate"]
+        winning = (m > 0 and side_to_move == "w") or (m < 0 and side_to_move == "b")
+        return f"mate in {abs(m)}" if winning else f"mated in {abs(m)}"
+    if line.get("cp") is not None:
+        return f"{line['cp'] / 100.0:+.2f}"
+    return ""
+
+
+def summarize_maia(maia_dict: dict) -> str:
+    if not maia_dict:
+        return ""
+    rating = sorted(maia_dict.keys(), key=lambda x: int(x) if str(x).isdigit() else 0)[-1]
+    preds = maia_dict.get(rating) or []
+    if not preds:
+        return ""
+    top = " ".join(f"{p['rank']}.{p['san']}" for p in preds[:3] if p.get("san"))
+    return f"Maia3@{rating}: {top}" if top else ""
+
+
+def moment_to_pgn(moment: dict, owner_name: str, detail_move: dict | None = None) -> str:
+    game = moment.get("game", {})
+    color = game.get("color", "white")
+    opponent = game.get("opponent") or "Opponent"
+    white = owner_name if color == "white" else opponent
+    black = opponent if color == "white" else owner_name
+    white_elo = game.get("rating") if color == "white" else game.get("opponent_rating")
+    black_elo = game.get("opponent_rating") if color == "white" else game.get("rating")
+
+    played_at = game.get("played_at") or ""
+    date_str = played_at[:10].replace("-", ".") if len(played_at) >= 10 else "????.??.??"
+
+    move_num = moment.get("move_number", 1)
+    fen_parts = (moment.get("fen") or "").split()
+    if len(fen_parts) == 4:
+        full_fen = f"{' '.join(fen_parts)} 0 {move_num}"
+    else:
+        full_fen = moment.get("fen", "")
+
+    side_to_move = fen_parts[1] if len(fen_parts) >= 2 else ("w" if color == "white" else "b")
+    move_prefix = f"{move_num}." if side_to_move == "w" else f"{move_num}..."
+
+    best_san = moment.get("best_move_san") or ""
+    played_san = moment.get("san") or ""
+    win_loss = moment.get("win_loss", 0.0)
+    phase = moment.get("phase") or "game"
+
+    eval_str = ""
+    maia_str = ""
+    if detail_move:
+        lines = detail_move.get("best_lines") or []
+        if lines:
+            eval_str = format_eval(lines[0], side_to_move)
+        maia_str = summarize_maia(detail_move.get("maia") or {})
+
+    comment_bits = [f"Best: {best_san}" + (f" ({eval_str})" if eval_str else "")]
+    comment_bits.append(f"Played: {played_san} (-{win_loss:.1f}% win, {phase})")
+    if maia_str:
+        comment_bits.append(maia_str)
+    comment = ". ".join(comment_bits).replace("{", "(").replace("}", ")")
+
+    headers = [
+        ("Event", f"Blunder Drill ({phase}, -{win_loss:.1f}% win)"),
+        (
+            "Site",
+            f"{game.get('source', 'blunderbase')} #{game.get('id', '?')} ({game.get('speed', '')} {game.get('time_control', '')})".strip(),
+        ),
+        ("Date", date_str),
+        ("Round", "?"),
+        ("White", white),
+        ("Black", black),
+        ("Result", "*"),
+    ]
+    if white_elo:
+        headers.append(("WhiteElo", str(white_elo)))
+    if black_elo:
+        headers.append(("BlackElo", str(black_elo)))
+    if game.get("eco"):
+        headers.append(("ECO", game["eco"]))
+    if game.get("opening"):
+        headers.append(("Opening", game["opening"]))
+    headers.append(("SetUp", "1"))
+    headers.append(("FEN", full_fen))
+
+    lines_out = [f'[{k} "{escape_pgn(v)}"]' for k, v in headers]
+    lines_out.append("")
+    lines_out.append(
+        f"{move_prefix} {best_san} {{{comment}}} ({move_prefix} {played_san} {{Blunder played in game: -{win_loss:.1f}% win}}) *"
+    )
+    return "\n".join(lines_out)
+
+
+def import_to_scid(pgn_path: pathlib.Path, si5_path: pathlib.Path) -> bool:
+    if si5_path.exists() and shutil.which("fuser"):
+        proc = subprocess.run(["fuser", str(si5_path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if proc.returncode == 0:
+            print(
+                f"SKIP SCID import: {si5_path} is currently open in SCID. Close it in SCID first, or import {pgn_path} via File -> Import.",
+                file=sys.stderr,
+            )
+            return False
+
+    scid_bin = resolve_scid_bin()
+    tcl = f"""
+set dbPath "{si5_path}"
+if {{[file exists $dbPath]}} {{
+    file delete -force $dbPath
+    file delete -force [string replace $dbPath end-3 end ".sg5"]
+    file delete -force [string replace $dbPath end-3 end ".sn5"]
+}}
+set id [sc_base create SCID5 $dbPath]
+set res [sc_base import $id "{pgn_path}"]
+puts "SCID_IMPORTED=[lindex $res 0]"
+set warn [lindex $res 1]
+if {{$warn ne ""}} {{
+    puts "SCID_WARNINGS=$warn"
+}}
+sc_base close $id
+exit 0
+"""
+    with tempfile.NamedTemporaryFile("w", suffix=".tcl", delete=False) as tf:
+        tf.write(tcl)
+        tf_path = tf.name
+    try:
+        out = subprocess.run(
+            [scid_bin, tf_path],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        print(out.stdout.strip())
+        if out.stderr.strip():
+            print(out.stderr.strip(), file=sys.stderr)
+        return True
+    finally:
+        os.unlink(tf_path)
+
+
+def normalize_fen_key(fen: str) -> str:
+    parts = (fen or "").split()
+    return " ".join(parts[:4]) if len(parts) >= 4 else (fen or "").strip()
+
+
+def load_existing_pgn_entries(pgn_path: pathlib.Path) -> tuple[list[str], set[str]]:
+    if not pgn_path.exists():
+        return [], set()
+    raw = pgn_path.read_text(encoding="utf-8", errors="replace").strip()
+    if not raw:
+        return [], set()
+    chunks = [c.strip() for c in re.split(r"\n\s*\n(?=\[Event\s+\")", raw) if c.strip()]
+    fens: set[str] = set()
+    for chunk in chunks:
+        m = re.search(r'^\[FEN\s+"([^"]+)"\]', chunk, re.M)
+        if m:
+            fens.add(normalize_fen_key(m.group(1)))
+    return chunks, fens
+
+
+def fetch_moments_from_db(args) -> list[dict]:
+    cfg = {
+        "min_win_loss": args.min_win_loss,
+        "max_per_game": args.max_per_game,
+        "amount": args.amount,
+        "include_ai": args.include_ai,
+        "since": args.since,
+        "days": args.days,
+        "db_path": str(args.db) if args.db else "/data/blunderbase.db",
+    }
+    cfg_json = json.dumps(cfg)
+
+    if args.db:
+        # Local SQLite file; run with python3 (or uv --with chess if python-chess isn't installed globally)
+        py_cmd = [sys.executable, "-", cfg_json]
+        try:
+            import chess  # noqa: F401
+        except ImportError:
+            uv = shutil.which("uv") or os.path.expanduser("~/.local/bin/uv")
+            if uv and os.path.exists(uv):
+                py_cmd = [uv, "run", "--quiet", "--with", "chess", "python3", "-", cfg_json]
+        cmd = py_cmd
+    elif args.host in ("", "local", "localhost"):
+        cmd = ["docker", "exec", "-i", args.container, "python3", "-", cfg_json]
+    else:
+        cmd = [
+            "ssh",
+            "-o",
+            "BatchMode=yes",
+            args.host,
+            f"docker exec -i {shlex.quote(args.container)} python3 - {shlex.quote(cfg_json)}",
+        ]
+
+    res = subprocess.run(cmd, input=REMOTE_MOMENTS_PY, text=True, capture_output=True)
+    if res.returncode != 0:
+        raise SystemExit(f"DB query failed ({res.returncode}): {res.stderr.strip()}")
+    return json.loads(res.stdout).get("moments", [])
+
+
+def main() -> None:
+    load_config_env()
+    scid_dir = pathlib.Path(os.environ.get("SCID_DIR", "~/chess/scid")).expanduser()
+    default_pgn = scid_dir / "pgn/blunder_drills.pgn"
+    default_si5 = scid_dir / "databases/my_blunders.si5"
+    default_host = os.environ.get("BLUNDERBASE_HOST", "local")
+    default_container = os.environ.get("BLUNDERBASE_CONTAINER", "blunderbase")
+    default_db = os.environ.get("BLUNDERBASE_DB_PATH") or None
+    default_owner = os.environ.get("CHESS_OWNER_NAME", "Player")
+
+    ap = argparse.ArgumentParser(description="Export Blunderbase worst moments to a SCID drill PGN.")
+    ap.add_argument("--amount", type=int, default=500, help="Max moments to export (default: 500)")
+    ap.add_argument("--days", type=int, default=None, help="Limit to games played within the last N days")
+    ap.add_argument("--since", default=None, help="Limit to games played on/after YYYY-MM-DD")
+    ap.add_argument("--max-per-game", type=int, default=3, help="Max blunders per game (0 = unlimited, default: 3)")
+    ap.add_argument("--min-win-loss", type=float, default=15.0, help="Minimum win%% loss to include (default: 15.0)")
+    ap.add_argument("--include-ai", action="store_true", help="Include AI / from-position practice games")
+    ap.add_argument("--no-details", action="store_true", help="Skip eval/Maia3 details in drill comments")
+    ap.add_argument("--source", choices=("auto", "db", "mcp"), default="auto", help="Fetch source: auto, db, or mcp")
+    ap.add_argument(
+        "--db",
+        type=pathlib.Path,
+        default=pathlib.Path(default_db).expanduser() if default_db else None,
+        help="Path to local blunderbase.db SQLite file (used when source=db)",
+    )
+    ap.add_argument("--host", default=default_host, help=f"SSH host for --source db, or 'local' (default: {default_host})")
+    ap.add_argument("--container", default=default_container, help=f"Docker container for --source db (default: {default_container})")
+    ap.add_argument("--mcp-url", default=None, help="Blunderbase MCP endpoint URL (for --source mcp)")
+    ap.add_argument("--mcp-token", default=None, help="Blunderbase MCP bearer token (for --source mcp)")
+    ap.add_argument("--owner", default=default_owner, help=f"Owner display name in PGN headers (default: {default_owner})")
+    ap.add_argument("--output", type=pathlib.Path, default=default_pgn, help=f"Output PGN path (default: {default_pgn})")
+    ap.add_argument("--append", action="store_true", help="Preserve existing drills in --output and prepend only new unique FENs")
+    ap.add_argument("--import-si5", action="store_true", help=f"Rebuild {default_si5} from generated PGN")
+    ap.add_argument("--si5", type=pathlib.Path, default=default_si5, help=f"Target .si5 database (default: {default_si5})")
+    args = ap.parse_args()
+
+    existing_entries: list[str] = []
+    seen_fens: set[str] = set()
+    if args.append:
+        existing_entries, seen_fens = load_existing_pgn_entries(args.output)
+
+    use_db = args.source == "db" or (args.source == "auto" and (args.max_per_game != 1 or args.since is not None))
+    client = None
+    if use_db:
+        moments = fetch_moments_from_db(args)
+    else:
+        url, token = load_mcp_credentials(args.mcp_url, args.mcp_token)
+        client = MCPClient(url, token)
+        client.initialize()
+
+        params = {"amount": args.amount}
+        if args.days is not None:
+            params["days"] = args.days
+
+        resp = client.call_tool("get_worst_recent_moments", params)
+        moments = resp.get("moments", [])
+
+    filtered = []
+    for m in moments:
+        g = m.get("game", {})
+        if not args.include_ai:
+            opp = (g.get("opponent") or "").lower()
+            if "lichess ai" in opp or g.get("variant") == "from position":
+                continue
+        if (m.get("win_loss") or 0.0) < args.min_win_loss:
+            continue
+        fen = m.get("fen")
+        fen_key = normalize_fen_key(fen or "")
+        if not fen_key or fen_key in seen_fens or not m.get("best_move_san"):
+            continue
+        seen_fens.add(fen_key)
+        filtered.append(m)
+
+    new_pgns = []
+    for m in filtered:
+        detail_move = None
+        if not args.no_details:
+            if "detail_move" in m:
+                detail_move = m.get("detail_move")
+            elif client is not None:
+                gid = m.get("game", {}).get("id")
+                ply = m.get("ply")
+                if gid is not None and ply is not None:
+                    try:
+                        gd = client.call_tool(
+                            "get_game",
+                            {
+                                "game_id": gid,
+                                "ply_start": max(0, ply - 1),
+                                "ply_end": ply + 1,
+                                "include_lines": True,
+                                "include_notes": False,
+                            },
+                        )
+                        for mv in gd.get("moves", []):
+                            if mv.get("ply") == ply:
+                                detail_move = mv
+                                break
+                    except Exception as exc:
+                        print(f"Warning: detail lookup failed for game #{gid} ply {ply}: {exc}", file=sys.stderr)
+        new_pgns.append(moment_to_pgn(m, args.owner, detail_move))
+
+    if args.append:
+        all_pgns = new_pgns + existing_entries
+        if new_pgns:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text("\n\n".join(all_pgns) + "\n", encoding="utf-8")
+        print(f"ADDED_DRILLS={len(new_pgns)} TOTAL_DRILLS={len(all_pgns)} ({args.output})")
+        needs_import = (
+            args.import_si5
+            and bool(all_pgns)
+            and (
+                bool(new_pgns)
+                or not args.si5.exists()
+                or (args.output.exists() and args.output.stat().st_mtime > args.si5.stat().st_mtime)
+            )
+        )
+        if needs_import:
+            import_to_scid(args.output, args.si5)
+    else:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text("\n\n".join(new_pgns) + ("\n" if new_pgns else ""), encoding="utf-8")
+        print(f"Wrote {len(new_pgns)} blunder drills to {args.output}")
+        if args.import_si5 and new_pgns:
+            import_to_scid(args.output, args.si5)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,15 @@
+{
+  "engines": [
+    {
+      "id": "stockfish",
+      "name": "Stockfish 19",
+      "command": "/usr/bin/stockfish",
+      "args": [],
+      "options": {
+        "Threads": "6",
+        "Hash": "1024",
+        "SyzygyPath": "/home/YOUR_USER/scid-web/data/tablebases/3-4-5"
+      }
+    }
+  ]
+}
