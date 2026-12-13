@@ -2,7 +2,9 @@
 
 Glue scripts, deployment templates, and OTB scoresheet tooling for a self-hosted chess study pipeline combining **Lichess / Chess.com**, **[Blunderbase](https://github.com/philphilphil/blunderbase)**, **[scidCommunity](https://github.com/whelanh/scidCommunity)** (`scid-web`), and **[Tailscale](https://tailscale.com/)**.
 
-This is the companion repository to a blog series on building a private, zero-cloud chess database and study workbench.
+This is the companion repository to the **[Self-Hosted Chess Workbench](https://aacero.github.io/blog/)** blog series on *The Lapsed Academic's Workbench* — building a private, zero-cloud chess database and study workbench.
+
+> **Just want to get started on Windows (no Linux, Docker, or Tailscale)?** See the beginner-friendly **[Windows Quickstart Guide](docs/windows-quickstart.md)** using one-click Windows installers for Blunderbase and `scidCommunity`.
 
 ## Architecture Overview
 
@@ -63,6 +65,7 @@ flowchart LR
 | [`tools/scoresheet-validator/`](tools/scoresheet-validator/) | Python package for handwritten scoresheet OCR, beam-search legality repair, FEN-aware PGN reconciliation, and USCF API header enrichment |
 | [`deploy/tailscale/`](deploy/tailscale/) | `scid-web` systemd unit, `engines.json` template, and Tailscale Serve guide |
 | [`deploy/systemd/`](deploy/systemd/) | Weekly update and daily backup systemd user timers |
+| [`docs/windows-quickstart.md`](docs/windows-quickstart.md) | Beginner-friendly Windows 10/11 setup guide (Blunderbase + `scidCommunity` + Stockfish + LumbrasGigaBase, no Linux/Docker/Tailscale) |
 | [`docs/scoresheet-checklist.md`](docs/scoresheet-checklist.md) | End-to-end OTB paper scoresheet workflow checklist |
 
 ---
