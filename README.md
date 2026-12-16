@@ -2,9 +2,13 @@
 
 Glue scripts, deployment templates, and OTB scoresheet tooling for a self-hosted chess study pipeline combining **Lichess / Chess.com**, **[Blunderbase](https://github.com/philphilphil/blunderbase)**, **[scidCommunity](https://github.com/whelanh/scidCommunity)** (`scid-web`), and **[Tailscale](https://tailscale.com/)**.
 
-This is the companion repository to the **[Self-Hosted Chess Workbench](https://aacero.github.io/blog/)** blog series on *The Lapsed Academic's Workbench* — building a private, zero-cloud chess database and study workbench.
+This is the companion repository to the **[Self-Hosted Chess Workbench](https://aacero.github.io/blog/)** series on *[The Lapsed Academic's Workbench](https://aacero.github.io/blog/)* — building a private, zero-cloud chess database and study workbench:
 
-> **Just want to get started on Windows (no Linux, Docker, or Tailscale)?** See the beginner-friendly **[Windows Quickstart Guide](docs/windows-quickstart.md)** using one-click Windows installers for Blunderbase and `scidCommunity`.
+- **Part 1:** [Your Own Private Chess Cloud: `scid-web` + Tailscale](https://aacero.github.io/blog/private-chess-cloud-scid-web-tailscale/)
+- **Part 2:** [Automating Your Chess Archive: Lichess, Chess.com, and FICS → Blunderbase → SCID](https://aacero.github.io/blog/automated-online-games-repertoire-pipeline/)
+- **Part 3:** [Turning Your Own Blunders Into Daily Spoiler-Free Drills (Blunderbase + `scid-web` Quiz Mode)](https://aacero.github.io/blog/turning-your-blunders-into-daily-drills/)
+- **Bonus (E-Boards):** [Playing and Studying Over the Board: Chessnut E-Boards with `scid-web`](https://aacero.github.io/blog/chessnut-eboards-with-scid-web/)
+- **Bonus (Windows):** [Windows Quickstart: A Private Chess Workbench Without Linux, Docker, or Tailscale](https://aacero.github.io/blog/windows-chess-workbench-quickstart/) (also in [`docs/windows-quickstart.md`](docs/windows-quickstart.md))
 
 ## Architecture Overview
 
