@@ -1,4 +1,17 @@
-# chess-workbench
+<div align="center">
+  <a href="https://aacero.github.io/blog/">
+    <img src="docs/media/la-owl.png" alt="The Lapsed Academic's Workbench" width="200">
+  </a>
+
+  <h1>chess-workbench</h1>
+
+  <p>Self-hosted chess study pipeline combining <strong>SCID (<code>scid-web</code>)</strong>, <strong>Blunderbase</strong>, <strong>OTB Scoresheet OCR</strong> &amp; <strong>Tailscale</strong></p>
+
+  <p>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3fb950" alt="License: MIT"></a>
+    <a href="https://aacero.github.io/blog/"><img src="https://img.shields.io/badge/Blog-The%20Lapsed%20Academic's%20Workbench-58a6ff" alt="Blog"></a>
+  </p>
+</div>
 
 Glue scripts, deployment templates, and OTB scoresheet tooling for a self-hosted chess study pipeline combining **Lichess / Chess.com**, **[Blunderbase](https://github.com/philphilphil/blunderbase)**, **[scidCommunity](https://github.com/whelanh/scidCommunity)** (`scid-web`), and **[Tailscale](https://tailscale.com/)**.
 
